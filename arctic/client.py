@@ -129,9 +129,13 @@ class EventStream:
         import websocket
 
         while True:
+            ws = self._ws
+            if ws is None or not ws.connected:
+                raise ConnectionError("stream closed")
             try:
-                data = self._ws.recv()
-            except (websocket.WebSocketException, OSError) as exc:
+                data = ws.recv()
+            except (websocket.WebSocketException, OSError, AttributeError) as exc:
+                # AttributeError: close() from another thread tore the socket down mid-recv
                 raise ConnectionError(f"stream lost: {type(exc).__name__}") from None
             if not data:
                 continue

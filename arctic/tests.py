@@ -228,6 +228,14 @@ class WorkerTests(_Sent, unittest.TestCase):
         with mock.patch.object(client.EventStream, "connect", side_effect=client.Busy()):
             self.assertEqual(link._session(), worker.BUSY_RETRY_S)
 
+    def test_stop_mid_read_ends_the_session_cleanly(self):
+        link = self.link()
+        stream = client.EventStream("h", 8443, "0" * 64, "t")
+        stream._ws = mock.Mock(connected=True)
+        stream._ws.recv.side_effect = lambda: link.stop() or ""
+        with mock.patch.object(client.EventStream, "connect", return_value=stream):
+            self.assertEqual(link._session(), 0)
+
     def test_no_token_means_home_assistant_only(self):
         link = self.link(token="")
         with mock.patch.object(client.EventStream, "connect") as connect:
@@ -327,6 +335,7 @@ class ReadOnlyTests(_Sent, unittest.TestCase):
         class FakeWS:
             def __init__(self, *a, **k):
                 self.frames = list(stream)
+                self.connected = True
 
             def connect(self, url, **kw):
                 calls.append(("WS", url, kw.get("header")))
