@@ -1,0 +1,16 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  hub:
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
+    with:
+      app_id: arctic
+      # Headless runtime and heat_pump/1 (beta SDK); back to v0's SDK once 0.61 is stable.
+      sdk_ref: v0.61.0b2
+      # No browser tests: the connector has no pages.
+      selenium: false

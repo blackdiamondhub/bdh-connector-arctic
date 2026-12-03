@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bdh-connector-arctic"
+version = "0.1.0b1"
+description = "Black Diamond Hub connector: Arctic heat pumps read (read-only) through their Arctic Controller"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "bdh-sdk>=0.61.0b2,<1",
+    "websocket-client>=1.6",
+]
+
+[project.urls]
+Source = "https://github.com/blackdiamondhub/bdh-connector-arctic"
+
+[project.entry-points."blackdiamondhub.plugins"]
+arctic = "arctic.plugin:spec"
+
+[tool.setuptools.packages.find]
+include = ["arctic", "arctic.*"]
+
+[tool.setuptools.package-data]
+arctic = ["fixtures/*.json"]

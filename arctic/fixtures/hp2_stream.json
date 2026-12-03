@@ -1,0 +1,173 @@
+[
+ {
+  "type": "hello",
+  "protocol_version": 1,
+  "device_id": "arctic-000000000002",
+  "boot_id": "0a27d300ade8046eeaeeafc7b5a52aa7",
+  "revision": 265013
+ },
+ {
+  "type": "snapshot",
+  "snapshot": {
+   "protocol_version": 1,
+   "device_id": "arctic-000000000002",
+   "device_name": "Arctic Heatpump #2",
+   "boot_id": "0a27d300ade8046eeaeeafc7b5a52aa7",
+   "revision": 265013,
+   "captured_at_ms": 611437759,
+   "state": {
+    "connected": true,
+    "unit_on": true,
+    "mode": "hot_water_cooling",
+    "operation": "heating",
+    "defrosting": false,
+    "components": {
+     "compressor": true,
+     "fan": true,
+     "fan_level": 3,
+     "water_pump": true,
+     "backup_heater": false,
+     "reversing_valve_request": false
+    },
+    "temperatures_c": {
+     "tank": 33,
+     "outlet": 38,
+     "inlet": 33,
+     "outdoor_ambient": -2,
+     "discharge": 46,
+     "suction": -11,
+     "outdoor_coil": -8,
+     "indoor_coil": 36,
+     "ipm": 9
+    },
+    "trends": {
+     "tank": "rising",
+     "outlet": "falling",
+     "inlet": "steady"
+    },
+    "setpoints_c": {
+     "cooling": 10,
+     "heating": 40,
+     "hot_water": 50
+    },
+    "readings": {
+     "compressor_frequency_hz": 58,
+     "fan_rpm": 700,
+     "primary_eev": 90,
+     "aux_eev": 40,
+     "ac_voltage": 217,
+     "ac_current": 16,
+     "dc_voltage": 350,
+     "power_w": 3400,
+     "thermal_w": 10424,
+     "cop": 3.07,
+     "flow_lpm": 40,
+     "perf_source": "external",
+     "perf_fallback": false,
+     "supply_c": 34.4,
+     "return_c": 30.5,
+     "delta_t": 3.9
+    },
+    "energy": {
+     "reset_id": "a7a5022b",
+     "electrical_wh": 616022,
+     "thermal_wh": {
+      "heating": 0,
+      "cooling": 0,
+      "hot_water": 1798638
+     }
+    },
+    "error": {
+     "active": false,
+     "code": null,
+     "name": null,
+     "description": null,
+     "severity": null,
+     "help_url": null
+    }
+   }
+  }
+ },
+ {
+  "type": "snapshot",
+  "snapshot": {
+   "protocol_version": 1,
+   "device_id": "arctic-000000000002",
+   "device_name": "Arctic Heatpump #2",
+   "boot_id": "0a27d300ade8046eeaeeafc7b5a52aa7",
+   "revision": 265014,
+   "captured_at_ms": 611438772,
+   "state": {
+    "connected": true,
+    "unit_on": true,
+    "mode": "hot_water_cooling",
+    "operation": "heating",
+    "defrosting": false,
+    "components": {
+     "compressor": true,
+     "fan": true,
+     "fan_level": 3,
+     "water_pump": true,
+     "backup_heater": false,
+     "reversing_valve_request": false
+    },
+    "temperatures_c": {
+     "tank": 33,
+     "outlet": 38,
+     "inlet": 33,
+     "outdoor_ambient": -2,
+     "discharge": 46,
+     "suction": -11,
+     "outdoor_coil": -8,
+     "indoor_coil": 36,
+     "ipm": 9
+    },
+    "trends": {
+     "tank": "rising",
+     "outlet": "falling",
+     "inlet": "steady"
+    },
+    "setpoints_c": {
+     "cooling": 10,
+     "heating": 40,
+     "hot_water": 50
+    },
+    "readings": {
+     "compressor_frequency_hz": 58,
+     "fan_rpm": 700,
+     "primary_eev": 90,
+     "aux_eev": 40,
+     "ac_voltage": 217,
+     "ac_current": 16,
+     "dc_voltage": 350,
+     "power_w": 3400,
+     "thermal_w": 10410,
+     "cop": 3.06,
+     "flow_lpm": 40,
+     "perf_source": "external",
+     "perf_fallback": false,
+     "supply_c": 34.5,
+     "return_c": 30.6,
+     "delta_t": 3.9
+    },
+    "energy": {
+     "reset_id": "a7a5022b",
+     "electrical_wh": 616023,
+     "thermal_wh": {
+      "heating": 0,
+      "cooling": 0,
+      "hot_water": 1798641
+     }
+    },
+    "error": {
+     "active": false,
+     "code": null,
+     "name": null,
+     "description": null,
+     "severity": null,
+     "help_url": null
+    }
+   }
+  }
+ }
+]
