@@ -13,5 +13,5 @@ jobs:
       id-token: write
       attestations: write
     with:
-      sdk_ref: v0.61.0b2
+      sdk_ref: v0
     secrets: inherit
