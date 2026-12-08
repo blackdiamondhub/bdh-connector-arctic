@@ -514,6 +514,7 @@ class LinkSurvivesEveryFailureTests(_Sent, unittest.TestCase):
                                                       lambda self: self._session()))
                 stack.enter_context(mock.patch.object(worker.Link, "_snapshot",
                                                       lambda self, state: self.on_state(state)))
+                stack.enter_context(mock.patch.object(worker.Link, "_step", lambda self, what, fn: fn()))
             for label, owner, name, fn in failing:
                 stack.enter_context(mock.patch.object(owner, name, counted(label, fn)))
             for label, owner, name, _fn in self.STEPS:  # count the healthy steps too
@@ -628,3 +629,241 @@ class RestLoopSurvivesEveryFailureTests(_Sent, unittest.TestCase):
     def test_every_step_raising_at_once_still_polls_again(self):
         polls, died, _reached = self._run_rest(list(self.STEPS))
         self.assertEqual((polls, died), (self.POLLS, []))
+
+# -- the hub going away: nothing stale, nothing counted twice, nothing skipped ---------------------
+
+class _Hub:
+    """The broker's appliances backend with a hub that can go away: an op in ``down`` raises
+    BrokerError, as a restarting hub does, and the SDK turns that into False."""
+
+    app_from_token = True
+    ALL = frozenset({"report", "event", "signal"})
+
+    def __init__(self):
+        self.down, self.took = set(), []
+
+    def _call(self, op, payload):
+        if op in self.down:
+            _broker_down()
+        self.took.append({"op": op, **payload})
+        return True
+
+    def report(self, app_id, payload):
+        return self._call("report", payload)
+
+    def event(self, app_id, payload):
+        return self._call("event", payload)
+
+    def signal(self, app_id, payload):
+        return self._call("signal", payload)
+
+    def ops(self, op):
+        return [t for t in self.took if t["op"] == op]
+
+
+_BAD = {"_bad": True}  # a snapshot decode() can't read
+
+
+class _Script:
+    """A controller stream played at set times: ``(t, state)`` steps, then the socket drops.
+    ``probes`` gets ``(t, on_fallback)`` once each snapshot has been handled."""
+
+    def __init__(self, steps, now):
+        self.steps, self.now, self.probes, self.last = list(steps), now, [], None
+
+    def connect(self):
+        return self
+
+    def _probe(self):
+        if self.last is not None:
+            self.probes.append((self.last, connector.on_fallback("hp2")))
+
+    def recv(self):
+        self._probe()
+        if not self.steps:
+            self.last = None
+            raise ConnectionError("stream closed")
+        t, state = self.steps.pop(0)
+        self.now[0], self.last = t, t
+        return {"type": "snapshot", "snapshot": {"state": state}}
+
+    def close(self):
+        pass
+
+
+class HubOutageTests(_Sent, unittest.TestCase):
+    """Through the SDK's real send path (a backend whose hub restarts), the link keeps readings
+    honest: readings survive event and signal failures, unusable readings hand over to Home
+    Assistant and come back on the same socket, an edge is counted once however often its delivery
+    is retried, and the event log and history resume where the hub stopped taking them."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub = _Hub()
+        ap.set_backend(self.hub)
+        self.now = [0.0]
+        real = decode.from_state
+
+        def from_state(state):
+            if isinstance(state, dict) and state.get("_bad"):
+                raise ValueError("unreadable snapshot")
+            return real(state)
+
+        for patch in (mock.patch.object(worker, "mono", lambda: self.now[0]),
+                      mock.patch.object(connector, "clock", lambda: self.now[0]),
+                      mock.patch.object(worker, "clock", lambda: T0 + self.now[0]),
+                      mock.patch.object(worker, "sleep", lambda s: None),
+                      mock.patch.object(decode, "from_state", from_state)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def play(self, link, steps):
+        stream = _Script(steps, self.now)
+        with mock.patch.object(client, "EventStream", lambda *a: stream):
+            wait = link._session()
+        return wait, dict(stream.probes)
+
+    def test_unusable_readings_hand_over_to_home_assistant_and_recover_on_the_same_socket(self):
+        link = self.link()
+        connector.link_down("hp2")  # as Link.run starts
+        steps = [(0, _state())] + [(t, _BAD) for t in range(10, 101, 10)] + [(110, _state()), (120, _state())]
+        _wait, fallback = self.play(link, steps)
+        self.assertFalse(fallback[0], "a good reading puts the direct link up")
+        self.assertFalse(fallback[20], "a short gap keeps it")
+        self.assertTrue(fallback[100], "unusable readings for long enough hand over to Home Assistant")
+        self.assertFalse(fallback[110], "the next good reading on the same socket takes it back")
+        sigs = [(s["signal"]["code"], s["signal"]["active"]) for s in self.hub.ops("signal")]
+        self.assertIn(("source_degraded", True), sigs)
+        self.assertEqual(sigs[-1], ("source_degraded", False))
+        self.assertEqual([r["observed_at"] for r in self.hub.ops("report")], [T0, T0 + 110])
+
+    def test_a_hub_that_takes_no_reports_hands_over_too(self):
+        link = self.link()
+        connector.link_down("hp2")
+        self.hub.down = {"report"}
+        steps = [(t, _state(temperatures_c__tank=30 + t / 10)) for t in range(0, 121, 10)]
+        _wait, fallback = self.play(link, steps)
+        self.assertTrue(fallback[120])
+        self.assertEqual(self.hub.ops("report"), [])
+
+    def test_readings_survive_event_and_signal_failures(self):
+        link = self.link()
+        connector.link_down("hp2")
+        self.hub.down = {"event", "signal"}
+        steps = [(0, _state(components__compressor=False)), (20, _state()), (40, _state(error=_FAULT)),
+                 (60, _state(error=_FAULT, temperatures_c__tank=40)), (80, _state(error=_FAULT))]
+        _wait, fallback = self.play(link, steps)
+        self.assertFalse(any(fallback.values()), "event and signal failures must not cost the readings")
+        self.assertEqual([r["observed_at"] for r in self.hub.ops("report")],
+                         [T0, T0 + 20, T0 + 40, T0 + 60, T0 + 80])
+        self.assertEqual(self.hub.ops("event"), [])
+        # The hub is back: what waited is delivered once, in order.
+        self.hub.down = set()
+        link.on_state(_state(error=_FAULT), now=T0 + 100)
+        link.on_state(_state(error=_FAULT), now=T0 + 110)
+        self.assertEqual([(e["kind"], e["observed_at"]) for e in self.hub.ops("event")],
+                         [("compressor_start", T0 + 20), ("fault_raised", T0 + 40)])
+        self.assertEqual([s["signal"]["code"] for s in self.hub.ops("signal")], ["E27"])
+
+    def test_a_snapshot_retried_after_a_failed_delivery_counts_its_edge_once(self):
+        for how in ("the hub refuses", "the call raises"):
+            with self.subTest(how=how):
+                self.hub.took.clear()
+                link = self.link()
+                patch = mock.patch.object(ap, "event", _broker_down) if how == "the call raises" else None
+                self.hub.down = set(_Hub.ALL)
+                link.on_state(_state(components__compressor=False), now=T0)
+                if patch:
+                    patch.start()
+                for i in range(1, 9):  # the same start, again and again, while delivery fails
+                    link.on_state(_state(), now=T0 + i * 10)
+                if patch:
+                    patch.stop()
+                self.assertEqual(len(link.compressor_starts), 1)
+                self.hub.down = set()
+                link.on_state(_state(), now=T0 + 100)
+                link.on_state(_state(), now=T0 + 110)
+                self.assertEqual([e["kind"] for e in self.hub.ops("event")], ["compressor_start"])
+                self.assertNotIn("short_cycling", {s["signal"]["code"] for s in self.hub.ops("signal")})
+
+    def _baseline(self, run):
+        """What the hub gets when it never goes away (a separate link, store and hub)."""
+        hub, store = _Hub(), self.store
+        ap.set_backend(hub)
+        self.store = worker.Store(Path(self.tmp.name) / "baseline.json")
+        try:
+            run(self.link(api_key="k"))
+        finally:
+            self.store = store
+            ap.set_backend(self.hub)
+        return hub.took
+
+    def _down_after(self, n, op):
+        real = self.hub._call
+
+        def call(o, payload):
+            if o == op and len(self.hub.ops(op)) >= n:
+                self.hub.down.add(op)
+            return real(o, payload)
+        self.hub._call = call
+
+    def test_the_event_log_resumes_at_the_first_entry_the_hub_missed(self):
+        rest = _fixture("hp1_rest.json")["events"]
+        link = self.link(api_key="k")
+        with mock.patch.object(worker.Link, "_get", lambda self, *a, **k: rest):
+            want = [(e["kind"], e["observed_at"]) for e in self._baseline(lambda l: l.poll_events())]
+            self.assertGreaterEqual(len(want), 3)
+            self._down_after(2, "event")
+            with self.assertRaises(worker.NotDelivered):
+                link.poll_events()
+            self.assertEqual(len(self.hub.ops("event")), 2)
+            del self.hub._call
+            self.hub.down = set()
+            link.poll_events()
+            link.poll_events()
+        self.assertEqual([(e["kind"], e["observed_at"]) for e in self.hub.ops("event")], want)
+
+    def test_the_history_backfill_resumes_and_is_done_only_when_complete(self):
+        hist = _fixture("hp1_rest.json")["history"]
+        t_end = max(s["t"] for s in hist["samples"])
+        link = self.link(api_key="k")
+        with mock.patch.object(worker.Link, "_get", lambda self, *a, **k: hist), \
+                mock.patch.object(worker, "clock", return_value=t_end + 1):
+            want = [r["observed_at"] for r in self._baseline(lambda l: l.backfill_history())]
+            self.assertGreaterEqual(len(want), 3)
+            self._down_after(2, "report")
+            with self.assertRaises(worker.NotDelivered):
+                link.backfill_history()
+            self.assertFalse(self.store.get("hp2").get("history_backfilled"))
+            del self.hub._call
+            self.hub.down = set()
+            link.backfill_history()
+            self.assertTrue(self.store.get("hp2").get("history_backfilled"))
+            link.backfill_history()
+        self.assertEqual([r["observed_at"] for r in self.hub.ops("report")], want)
+
+    def test_the_rest_poller_retries_soon_when_the_hub_missed_entries(self):
+        import threading
+        link = self.link(api_key="k")
+        link.stop_event = _StopAfter(1)
+        with mock.patch.object(worker.Link, "_identity", lambda self: {}), \
+                mock.patch.object(worker.Link, "poll_events", side_effect=worker.NotDelivered("event log")):
+            t = threading.Thread(target=link._rest_loop, daemon=True)
+            t.start()
+            t.join(10)
+        self.assertEqual(link.stop_event.waits, [worker.DELIVERY_RETRY_S])
+        self.assertTrue(link.rest_ok)
+
+    def test_backoff_grows_caps_and_resets_after_a_usable_session(self):
+        link = self.link()
+        waits = []
+        with mock.patch.object(client.EventStream, "connect", side_effect=OSError("refused")):
+            for _ in range(9):
+                waits.append(link._session())
+        self.assertEqual(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300])
+        wait, _ = self.play(link, [(0, _BAD), (10, _BAD)])  # connected, but nothing usable
+        self.assertEqual(wait, 300, "a session with no usable reading doesn't reset the backoff")
+        wait, _ = self.play(link, [(20, _state())])
+        self.assertEqual(wait, worker.BACKOFF_MIN_S, "a usable session resets it")
+        with mock.patch.object(client.EventStream, "connect", side_effect=OSError("refused")):
+            self.assertEqual(link._session(), worker.BACKOFF_MIN_S * 2)
