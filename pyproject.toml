@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-connector-arctic"
-version = "0.1.0b2"
+version = "0.1.0b3"
 description = "Black Diamond Hub connector: Arctic heat pumps read (read-only) through their Arctic Controller"
 readme = "README.md"
 license = { text = "MIT" }
