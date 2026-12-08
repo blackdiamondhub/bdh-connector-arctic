@@ -404,3 +404,227 @@ class ReadOnlyTests(_Sent, unittest.TestCase):
                 self.assertEqual(method, "GET")
                 self.assertIn(target.split("?")[0], client.READ_PATHS)
         self.assertTrue(self.sent("report"))
+
+
+# -- a failure never ends a link's thread ---------------------------------------------------------
+
+class _StopAfter:
+    """A link's stop event without the waits: the loop runs session after session at once, and
+    stops after ``n`` waits. ``waits`` holds what each wait was asked for (the backoff)."""
+
+    def __init__(self, n):
+        self.n, self.waits, self._set = n, [], False
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) >= self.n:
+            self._set = True
+        return self._set
+
+
+class _FakeStream:
+    """A controller that sends two snapshots (compressor off, then on with a fault) and drops."""
+
+    def __init__(self, *args):
+        self.states = [_state(components__compressor=False), _state(error=_FAULT)]
+
+    def connect(self):
+        return self
+
+    def recv(self):
+        if self.states:
+            return {"type": "snapshot", "snapshot": {"state": self.states.pop(0)}}
+        raise ConnectionError("stream closed")
+
+    def close(self):
+        pass
+
+
+_FAULT = {"active": True, "code": "E27", "name": "Outdoor sensor fault", "description": "Check the sensor.",
+          "severity": "error", "help_url": None}
+
+
+def _broker_down(*args, **kwargs):
+    from bdh_sdk.rpc import BrokerError
+    raise BrokerError("broker connection failed after connecting: RemoteDisconnected", "unavailable",
+                      maybe_sent=True)
+
+
+def _boom(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+class LinkSurvivesEveryFailureTests(_Sent, unittest.TestCase):
+    """A session that raises, at any step, never ends the link's thread: the next connection runs.
+
+    Each hub restart makes broker calls raise ``BrokerError``; ``Link.run`` caught only the client's
+    own errors, so one from a report, signal or event ended the thread, and the Manager doesn't
+    restart a link whose settings are unchanged: the heat pump went unreported until the app restarted.
+    """
+
+    SESSIONS = 3
+
+    # Every call a session makes, at the connector's boundaries.
+    STEPS = (
+        ("connect (unexpected client error)", _FakeStream, "connect", _boom),
+        ("read (unexpected client error)", _FakeStream, "recv", _boom),
+        ("close", _FakeStream, "close", _boom),
+        ("decode", decode, "from_state", _boom),
+        ("link up", connector, "link_up", _boom),
+        ("link down", connector, "link_down", _boom),
+        ("fallback check", connector, "on_fallback", _boom),
+        ("report (broker down)", ap, "report", _broker_down),
+        ("event (broker down)", ap, "event", _broker_down),
+        ("signal (broker down)", ap, "signal", _broker_down),
+        ("state save", worker.Store, "update", _boom),
+    )
+
+    def _run_link(self, failing, unguarded=False):
+        """Run Link.run in a thread for SESSIONS sessions; return (sessions run, uncaught errors)."""
+        import contextlib
+        import itertools
+        import threading
+
+        died, self.reached = [], {}
+        link = self.link()
+        link.stop_event = _StopAfter(self.SESSIONS)
+        ticks = itertools.count(T0, 100)
+
+        def hook(args):
+            died.append(args.exc_type)
+
+        def counted(label, fn):
+            def run(*args, **kwargs):
+                self.reached[label] = self.reached.get(label, 0) + 1
+                return fn(*args, **kwargs)
+            return run
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(client, "EventStream", _FakeStream))
+            stack.enter_context(mock.patch.object(worker, "clock", lambda: next(ticks)))
+            stack.enter_context(mock.patch.object(threading, "excepthook", hook))
+            if unguarded:  # the loop as it was: no guard around a session or a snapshot
+                stack.enter_context(mock.patch.object(worker.Link, "_guarded_session",
+                                                      lambda self: self._session()))
+                stack.enter_context(mock.patch.object(worker.Link, "_snapshot",
+                                                      lambda self, state: self.on_state(state)))
+            for label, owner, name, fn in failing:
+                stack.enter_context(mock.patch.object(owner, name, counted(label, fn)))
+            for label, owner, name, _fn in self.STEPS:  # count the healthy steps too
+                if all(label != f[0] for f in failing):
+                    stack.enter_context(mock.patch.object(owner, name, counted(label, getattr(owner, name))))
+            link.start()
+            link.join(10)
+            self.assertFalse(link.is_alive(), "the link never stopped")
+        self.waits = link.stop_event.waits
+        return len(self.waits), died
+
+    def test_a_healthy_session_reaches_every_step(self):
+        sessions, died = self._run_link([])
+        self.assertEqual((sessions, died), (self.SESSIONS, []))
+        for label, *_ in self.STEPS:
+            self.assertGreaterEqual(self.reached.get(label, 0), self.SESSIONS, f"{label} isn't reached")
+        self.assertTrue(self.sent("report") and self.sent("event") and self.sent("signal"))
+
+    def test_every_step_that_raises_leaves_the_link_running(self):
+        for step in self.STEPS:
+            label = step[0]
+            with self.subTest(step=label):
+                ap.set_backend(None)
+                connector.forget()
+                sessions, died = self._run_link([step])
+                self.assertEqual(died, [], f"{label}: the link thread died")
+                self.assertEqual(sessions, self.SESSIONS, f"{label}: the next session didn't run")
+                self.assertGreaterEqual(self.reached.get(label, 0), self.SESSIONS, f"{label}: never ran")
+
+    def test_every_step_raising_at_once_still_reconnects_with_backoff(self):
+        sessions, died = self._run_link(list(self.STEPS))
+        self.assertEqual((sessions, died), (self.SESSIONS, []))
+        # Never a tight loop: each retry waits at least the minimum backoff, and it grows.
+        self.assertGreaterEqual(min(self.waits), worker.BACKOFF_MIN_S * 0.8)  # less the jitter
+        self.assertEqual(self.waits, sorted(self.waits))
+        self.assertGreater(self.waits[-1], self.waits[0])
+
+    def test_negative_control_an_unguarded_link_dies_on_the_broker_error(self):
+        sessions, died = self._run_link([self.STEPS[7]], unguarded=True)  # report: broker down
+        self.assertEqual(sessions, 0)
+        from bdh_sdk.rpc import BrokerError
+        self.assertEqual(died, [BrokerError])
+
+    def test_a_failed_report_keeps_the_stream_and_the_next_snapshot_reports(self):
+        real, calls = ap.report, []
+
+        def report(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                _broker_down()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(ap, "report", report):
+            self._run_link([])
+        self.assertEqual(self.reached.get("read (unexpected client error)"), self.SESSIONS * 3)
+        self.assertEqual(len(self.sent("report")), len(calls) - 1)
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_the_failure_is_logged_by_type_only(self):
+        with self.assertLogs("arctic", level="ERROR") as logs:
+            self._run_link([self.STEPS[9]])  # signal: broker down
+        text = "\n".join(logs.output)
+        self.assertIn("BrokerError", text)
+        self.assertNotIn("RemoteDisconnected", text)
+
+
+class RestLoopSurvivesEveryFailureTests(_Sent, unittest.TestCase):
+    """The REST poller (identity, event log, history) keeps polling whatever a step raises."""
+
+    POLLS = 3
+    STEPS = (
+        ("identity", worker.Link, "_identity", _boom),
+        ("set identity", connector, "set_identity", _boom),
+        ("event log (broker down)", worker.Link, "poll_events", _broker_down),
+        ("history (broker down)", worker.Link, "backfill_history", _broker_down),
+    )
+
+    def _run_rest(self, failing):
+        import contextlib
+        import threading
+
+        died, reached = [], {}
+        link = self.link(api_key="k")
+        link.stop_event = _StopAfter(self.POLLS)
+
+        def counted(label, fn):
+            def run(*args, **kwargs):
+                reached[label] = reached.get(label, 0) + 1
+                return fn(*args, **kwargs)
+            return run
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(worker.Link, "_identity", lambda self: {"firmware": "x"}))
+            stack.enter_context(mock.patch.object(worker.Link, "poll_events", lambda self: 0))
+            stack.enter_context(mock.patch.object(worker.Link, "backfill_history", lambda self: 0))
+            stack.enter_context(mock.patch.object(threading, "excepthook", lambda a: died.append(a.exc_type)))
+            for label, owner, name, fn in failing:
+                stack.enter_context(mock.patch.object(owner, name, counted(label, fn)))
+            t = threading.Thread(target=link._rest_loop, daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "the REST loop never stopped")
+        return len(link.stop_event.waits), died, reached
+
+    def test_every_step_that_raises_leaves_the_poller_running(self):
+        for step in self.STEPS:
+            with self.subTest(step=step[0]):
+                polls, died, reached = self._run_rest([step])
+                self.assertEqual((polls, died), (self.POLLS, []))
+                self.assertEqual(reached.get(step[0]), self.POLLS, f"{step[0]}: not retried every poll")
+
+    def test_every_step_raising_at_once_still_polls_again(self):
+        polls, died, _reached = self._run_rest(list(self.STEPS))
+        self.assertEqual((polls, died), (self.POLLS, []))

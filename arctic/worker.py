@@ -126,6 +126,7 @@ class Link(threading.Thread):
         self.rest_ok = None  # None = not tried; True/False after the latest event poll
         self.rest_base = None
         self.backoff = BACKOFF_MIN_S
+        self._failing = False  # on_state raised on the latest snapshot
 
     def __repr__(self):
         return f"Link({self.cfg.key})"
@@ -139,14 +140,40 @@ class Link(threading.Thread):
             stream.close()
 
     def run(self):
-        conn.link_down(self.cfg.key)
+        self._mark_down()
         if self.cfg.api_key:
             threading.Thread(target=self._rest_loop, name=f"arctic-{self.cfg.key}-rest", daemon=True).start()
         while not self.stop_event.is_set():
-            wait = self._session()
+            wait = self._guarded_session()
             if self.stop_event.wait(wait * random.uniform(0.8, 1.2)):
                 break
-        conn.link_down(self.cfg.key)
+        self._mark_down()
+
+    def _guarded_session(self):
+        """One session that can never end the thread. Anything it raises (the hub's broker
+        restarting under a report or signal, an unexpected client error) is logged by type, never
+        its text, and the next connection waits the usual backoff. The Manager only restarts a
+        link whose settings change, so a dead thread would stop this heat pump's readings."""
+        try:
+            return self._session()
+        except Exception as exc:  # noqa: BLE001 - keep the link; never log upstream text
+            stream, self.stream = self.stream, None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._mark_down()
+            wait, self.backoff = self.backoff, min(self.backoff * 2, BACKOFF_MAX_S)
+            log.error("%s: session failed (%s); reconnecting in about %.0fs", self.cfg.key,
+                      type(exc).__name__, wait)
+            return wait
+
+    def _mark_down(self):
+        try:
+            conn.link_down(self.cfg.key)
+        except Exception as exc:  # noqa: BLE001
+            log.error("%s: marking the link down failed (%s)", self.cfg.key, type(exc).__name__)
 
     def _session(self):
         """One connection; returns how long to wait before the next."""
@@ -217,7 +244,23 @@ class Link(threading.Thread):
                     self.backoff = BACKOFF_MIN_S
                     conn.link_up(self.cfg.key)
                     self._clear("source_degraded")
-                self.on_state(msg["snapshot"].get("state"))
+                self._snapshot(msg["snapshot"].get("state"))
+
+    def _snapshot(self, state):
+        """:meth:`on_state` for one snapshot without dropping the stream when it raises (the hub
+        restarting under a report, say): the next snapshot retries what wasn't sent. Logged by type
+        once per run of failures."""
+        try:
+            self.on_state(state)
+        except Exception as exc:  # noqa: BLE001 - keep the stream; never log upstream text
+            if not self._failing:
+                log.error("%s: a reading wasn't handled (%s); retrying with the next one", self.cfg.key,
+                          type(exc).__name__)
+            self._failing = True
+            return
+        if self._failing:
+            log.info("%s: readings handled again", self.cfg.key)
+        self._failing = False
 
     def _degraded(self):
         if conn.on_fallback(self.cfg.key):
@@ -372,8 +415,9 @@ class Link(threading.Thread):
             wait = EVENTS_EVERY_S
             try:
                 if identity is None:
-                    identity = self._identity()
-                    conn.set_identity(self.cfg.key, identity)
+                    found = self._identity()
+                    conn.set_identity(self.cfg.key, found)
+                    identity = found  # only once it is set: a failed set is retried next poll
                 self.poll_events()
                 self.rest_ok = True
                 self.backfill_history()
@@ -384,8 +428,8 @@ class Link(threading.Thread):
             except (OSError, ConnectionError, ValueError) as exc:
                 log.info("%s: REST: %s", self.cfg.key, type(exc).__name__)
                 self.rest_ok = False
-            except Exception:  # noqa: BLE001 - never kill the poller
-                log.exception("%s: REST poll failed", self.cfg.key)
+            except Exception as exc:  # noqa: BLE001 - never kill the poller; never log upstream text
+                log.error("%s: REST poll failed (%s)", self.cfg.key, type(exc).__name__)
                 self.rest_ok = False
             self.stop_event.wait(wait)
 
@@ -506,8 +550,8 @@ class Manager(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 self.sync()
-            except Exception:  # noqa: BLE001 - keep managing
-                log.exception("arctic: config reload failed")
+            except Exception as exc:  # noqa: BLE001 - keep managing; never log upstream text
+                log.error("arctic: config reload failed (%s)", type(exc).__name__)
             self.stop_event.wait(CONFIG_EVERY_S)
         for link in self.links.values():
             link.stop()
