@@ -39,6 +39,9 @@ HISTORY_WINDOW_S = 28800
 HISTORY_STEP_S = 300
 REST_PAUSE_S = 0.5
 SEND_PAUSE_S = 0.1  # the broker allows 20 calls/s per app
+STALE_AFTER_S = 30.0  # connected, but no reading the hub took for this long: let Home Assistant take over
+DELIVERY_RETRY_S = 60.0  # the hub didn't take event-log entries or history: try again this soon
+OUTBOX_MAX = 200  # stream events waiting for the hub (oldest dropped past this)
 
 SHORT_CYCLE_STARTS = 6  # compressor starts in an hour
 SHORT_CYCLE_CLEAR = 4
@@ -76,6 +79,11 @@ def defrost_limit_6h(outdoor_c):
 
 
 # -- persisted state ---------------------------------------------------------------------------------
+
+class NotDelivered(Exception):
+    """The hub didn't take a write (its broker restarting, say): progress up to it is kept and the
+    rest is retried, so nothing is skipped and nothing taken is sent twice."""
+
 
 class Store:
     """Small JSON state per appliance key, in ``$BDH_DATA_DIR/arctic_state.json``."""
@@ -126,6 +134,8 @@ class Link(threading.Thread):
         self.rest_ok = None  # None = not tried; True/False after the latest event poll
         self.rest_base = None
         self.backoff = BACKOFF_MIN_S
+        self.outbox = deque(maxlen=OUTBOX_MAX)  # (kind, at, data) stream events not yet taken by the hub
+        self._failing = set()  # delivery steps failing now (logged once per run of failures)
 
     def __repr__(self):
         return f"Link({self.cfg.key})"
@@ -139,14 +149,40 @@ class Link(threading.Thread):
             stream.close()
 
     def run(self):
-        conn.link_down(self.cfg.key)
+        self._mark_down()
         if self.cfg.api_key:
             threading.Thread(target=self._rest_loop, name=f"arctic-{self.cfg.key}-rest", daemon=True).start()
         while not self.stop_event.is_set():
-            wait = self._session()
+            wait = self._guarded_session()
             if self.stop_event.wait(wait * random.uniform(0.8, 1.2)):
                 break
-        conn.link_down(self.cfg.key)
+        self._mark_down()
+
+    def _guarded_session(self):
+        """One session that can never end the thread. Anything it raises (the hub's broker
+        restarting under a report or signal, an unexpected client error) is logged by type, never
+        its text, and the next connection waits the usual backoff. The Manager only restarts a
+        link whose settings change, so a dead thread would stop this heat pump's readings."""
+        try:
+            return self._session()
+        except Exception as exc:  # noqa: BLE001 - keep the link; never log upstream text
+            stream, self.stream = self.stream, None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._mark_down()
+            wait, self.backoff = self.backoff, min(self.backoff * 2, BACKOFF_MAX_S)
+            log.error("%s: session failed (%s); reconnecting in about %.0fs", self.cfg.key,
+                      type(exc).__name__, wait)
+            return wait
+
+    def _mark_down(self):
+        try:
+            conn.link_down(self.cfg.key)
+        except Exception as exc:  # noqa: BLE001
+            log.error("%s: marking the link down failed (%s)", self.cfg.key, type(exc).__name__)
 
     def _session(self):
         """One connection; returns how long to wait before the next."""
@@ -207,17 +243,66 @@ class Link(threading.Thread):
         return wait
 
     def _read(self):
-        up = False
+        """Snapshots until the stream drops. The link counts as up (the hub ignores Home Assistant's
+        readings) only while snapshots decode and the hub takes them; after :data:`STALE_AFTER_S`
+        without one it is marked down, so Home Assistant takes over, and the next good snapshot
+        on the same socket marks it up again."""
+        up, good_at = False, mono()
         while not self.stop_event.is_set():
             msg = self.stream.recv()
             kind = msg.get("type")
-            if kind == "snapshot" and isinstance(msg.get("snapshot"), dict):
-                if not up:
+            if kind != "snapshot" or not isinstance(msg.get("snapshot"), dict):
+                continue
+            if self._snapshot(msg["snapshot"].get("state")):
+                good_at = mono()
+                if not up and self._mark_up():
                     up = True
                     self.backoff = BACKOFF_MIN_S
-                    conn.link_up(self.cfg.key)
-                    self._clear("source_degraded")
-                self.on_state(msg["snapshot"].get("state"))
+                continue
+            if up and mono() - good_at >= STALE_AFTER_S:
+                up = False
+                log.warning("%s: no usable reading for %.0fs; Home Assistant's readings take over",
+                            self.cfg.key, STALE_AFTER_S)
+                self._mark_down()
+            if not up:
+                self._step("fallback", lambda: self._degraded() or True)
+
+    def _mark_up(self):
+        try:
+            conn.link_up(self.cfg.key)
+        except Exception as exc:  # noqa: BLE001 - retried with the next good snapshot
+            log.error("%s: marking the link up failed (%s)", self.cfg.key, type(exc).__name__)
+            return False
+        self._step("signals", lambda: self._clear("source_degraded") or True)
+        return True
+
+    def _snapshot(self, state):
+        """:meth:`on_state` for one snapshot, never raising: the stream stays up whatever fails.
+        Returns whether the reading is usable (decoded, and the hub has it)."""
+        usable = []
+
+        def run():
+            usable.append(self.on_state(state))
+            return True  # a reading the hub didn't take is logged by the report step
+
+        self._step("reading", run)
+        return bool(usable and usable[0])
+
+    def _step(self, what, fn):
+        """Run one delivery step; returns its truth. A raise or a False (the hub didn't take it) is
+        logged by type once per run of failures, never its text; what wasn't delivered is retried."""
+        try:
+            ok = bool(fn())
+            why = None if ok else "not taken"
+        except Exception as exc:  # noqa: BLE001 - keep the stream; never log upstream text
+            ok, why = False, type(exc).__name__
+        if why and what not in self._failing:
+            self._failing.add(what)
+            log.error("%s: %s failed (%s); retrying with the next reading", self.cfg.key, what, why)
+        elif not why and what in self._failing:
+            self._failing.discard(what)
+            log.info("%s: %s working again", self.cfg.key, what)
+        return ok
 
     def _degraded(self):
         if conn.on_fallback(self.cfg.key):
@@ -228,49 +313,74 @@ class Link(threading.Thread):
     # values, events and signals from one snapshot
 
     def on_state(self, state, now=None):
+        """Values, events and signals from one snapshot; returns whether the hub has the reading
+        (reported now, or held back only by the throttle).
+
+        Edges (a compressor start, say) are counted against the previous snapshot before anything is
+        sent, so a snapshot the hub didn't take is never counted twice; their events wait in
+        :attr:`outbox` until the hub takes them. The report goes first and the events and signals
+        after it, each on its own, so neither can hold a reading back."""
         now = clock() if now is None else now
         values = dec.from_state(state)
-        self._transitions(values, state if isinstance(state, dict) else {}, now)
+        self._transitions(values, now)
         self.prev = values
-        due = values != self.last_sent and now - self.last_sent_at >= REPORT_MIN_S
-        if due or now - self.last_sent_at >= HEARTBEAT_S:
-            if ap.report(self.cfg.key, values, observed_at=now, source=SOURCE):
-                self.last_sent, self.last_sent_at = values, now
         self.last_values = values
+        usable = self._step("report", lambda: self._report(values, now))
+        self._step("events", self._flush)
+        self._step("signals", lambda: self._signals(values, state if isinstance(state, dict) else {}, now) or True)
+        return usable
 
-    def _event(self, kind, at, **data):
-        ap.event(self.cfg.key, kind, observed_at=at, **data)
+    def _report(self, values, now):
+        due = values != self.last_sent and now - self.last_sent_at >= REPORT_MIN_S
+        if not (due or now - self.last_sent_at >= HEARTBEAT_S):
+            return True  # throttled: the hub took a report moments ago
+        if ap.report(self.cfg.key, values, observed_at=now, source=SOURCE):
+            self.last_sent, self.last_sent_at = values, now
+            return True
+        return False
 
-    def _transitions(self, v, state, now):
+    def _queue(self, kind, at, **data):
+        self.outbox.append((kind, at, data))
+
+    def _flush(self):
+        """Send the waiting stream events in order; stop at the first the hub doesn't take."""
+        while self.outbox:
+            kind, at, data = self.outbox[0]
+            if not ap.event(self.cfg.key, kind, observed_at=at, **data):
+                return False
+            self.outbox.popleft()
+        return True
+
+    def _transitions(self, v, now):
+        """Count this snapshot's edges and queue their events (no hub calls here)."""
         p = self.prev or {}
         ws_events = self.rest_ok is not True  # the event log has exact times; use it when we can
         if self.prev is not None:
             if v["compressor_on"] and not p.get("compressor_on"):
                 self.compressor_starts.append(now)
                 if ws_events:
-                    self._event("compressor_start", now)
+                    self._queue("compressor_start", now)
             elif p.get("compressor_on") and v["compressor_on"] is False and ws_events:
-                self._event("compressor_stop", now)
+                self._queue("compressor_stop", now)
             if v["defrost_on"] and not p.get("defrost_on"):
                 self.defrost_starts.append(now)
                 if ws_events:
-                    self._event("defrost_start", now)
+                    self._queue("defrost_start", now)
             elif p.get("defrost_on") and not v["defrost_on"] and ws_events:
-                self._event("defrost_end", now)
+                self._queue("defrost_end", now)
             if v["working_mode"] != p.get("working_mode") and ws_events:
-                self._event("mode_change", now, from_mode=p.get("working_mode"), to_mode=v["working_mode"])
+                self._queue("mode_change", now, from_mode=p.get("working_mode"), to_mode=v["working_mode"])
             if v["operation"] == "freeze_protection" and p.get("operation") != "freeze_protection":
                 self.freeze_runs.append(now)
-                self._event("freeze_protection", now, outdoor_temp=v["outdoor_temp"])
+                self._queue("freeze_protection", now, outdoor_temp=v["outdoor_temp"])
             old, new = set(p.get("fault_codes") or []), set(v["fault_codes"])
             if ws_events:
                 for code in sorted(new - old):
-                    self._event("fault_raised", now, code=code)
+                    self._queue("fault_raised", now, code=code)
                 for code in sorted(old - new):
-                    self._event("fault_cleared", now, code=code)
+                    self._queue("fault_cleared", now, code=code)
         if v["outdoor_temp"] is not None:
             self.outdoor.append((now, v["outdoor_temp"]))
-        self._signals(v, state, now)
 
     def _signals(self, v, state, now):
         for q, span in ((self.compressor_starts, 3600), (self.defrost_starts, 6 * 3600),
@@ -372,11 +482,17 @@ class Link(threading.Thread):
             wait = EVENTS_EVERY_S
             try:
                 if identity is None:
-                    identity = self._identity()
-                    conn.set_identity(self.cfg.key, identity)
+                    found = self._identity()
+                    conn.set_identity(self.cfg.key, found)
+                    identity = found  # only once it is set: a failed set is retried next poll
                 self.poll_events()
                 self.rest_ok = True
                 self.backfill_history()
+            except NotDelivered as exc:
+                self.rest_ok = True  # the controller answered; the hub didn't take it all
+                log.info("%s: the hub didn't take the %s; retrying in %.0fs", self.cfg.key, exc,
+                         DELIVERY_RETRY_S)
+                wait = DELIVERY_RETRY_S
             except client.Rejected:
                 log.warning("%s: the controller rejected the REST API key", self.cfg.key)
                 self.rest_ok = False
@@ -384,8 +500,8 @@ class Link(threading.Thread):
             except (OSError, ConnectionError, ValueError) as exc:
                 log.info("%s: REST: %s", self.cfg.key, type(exc).__name__)
                 self.rest_ok = False
-            except Exception:  # noqa: BLE001 - never kill the poller
-                log.exception("%s: REST poll failed", self.cfg.key)
+            except Exception as exc:  # noqa: BLE001 - never kill the poller; never log upstream text
+                log.error("%s: REST poll failed (%s)", self.cfg.key, type(exc).__name__)
                 self.rest_ok = False
             self.stop_event.wait(wait)
 
@@ -417,42 +533,65 @@ class Link(threading.Thread):
             if done or not new or offset >= (dec.num(page.get("total")) or 0) or self.stop_event.is_set():
                 break
             sleep(REST_PAUSE_S)
-        for ts, _ident, e in sorted(fresh, key=lambda x: x[0]):
-            kind = REST_KINDS.get(e.get("type"))
-            if kind is None:
-                continue
-            self._event(kind, ts, **_event_data(e))
-            sleep(SEND_PAUSE_S)
-        if fresh:
-            top = max(ts for ts, _i, _e in fresh)
-            ids = [i for ts, i, _e in fresh if ts == top] + (list(seen_at_hwm) if top == hwm else [])
-            self.store.update(self.cfg.key, events_hwm=top, events_seen=sorted(set(ids))[-50:])
+        # Advance the high-water mark only past entries the hub took (or that map to no event), so
+        # a broker restart mid-send resumes at the first entry it missed.
+        top, at_top, delivered = None, [], True
+        try:
+            for ts, ident, e in sorted(fresh, key=lambda x: x[0]):
+                kind = REST_KINDS.get(e.get("type"))
+                if kind is not None:
+                    if not ap.event(self.cfg.key, kind, observed_at=ts, **_event_data(e)):
+                        delivered = False
+                        break
+                    sleep(SEND_PAUSE_S)
+                if ts != top:
+                    top, at_top = ts, []
+                at_top.append(ident)
+        finally:
+            if top is not None:
+                ids = at_top + (list(seen_at_hwm) if top == hwm else [])
+                self.store.update(self.cfg.key, events_hwm=top, events_seen=sorted(set(ids))[-50:])
+        if not delivered:
+            raise NotDelivered("event log")
         return len(fresh)
 
     def backfill_history(self):
-        """Report the controller's 30 s history once, every :data:`HISTORY_STEP_S` (oldest first)."""
-        if self.store.get(self.cfg.key).get("history_backfilled"):
+        """Report the controller's 30 s history once, every :data:`HISTORY_STEP_S` (oldest first).
+
+        ``history_to`` keeps the last sample handled, so a broker restart mid-backfill resumes there
+        instead of skipping the rest; only a run that reaches the end marks the backfill done."""
+        saved = self.store.get(self.cfg.key)
+        if saved.get("history_backfilled"):
             return 0
         end = clock()
         start = end - HISTORY_DAYS * 86400
-        sent, t = 0, start + HISTORY_WINDOW_S
-        last_slot = None
-        while t <= end + HISTORY_WINDOW_S and not self.stop_event.is_set():
-            data = self._get("/api/heatpump/temperature-history", window=HISTORY_WINDOW_S, end=int(t))
-            for s in sorted(data.get("samples") or [], key=lambda s: dec.num(s.get("t")) or 0):
-                at = dec.num(s.get("t"))
-                if at is None or at < start or at > end:
-                    continue
-                slot = int(at // HISTORY_STEP_S)
-                if last_slot is not None and slot <= last_slot:
-                    continue
-                last_slot = slot
-                values = {k: v for k, v in dec.from_history_sample(s).items() if v is not None}
-                if values and ap.report(self.cfg.key, values, observed_at=at, source=SOURCE):
-                    sent += 1
-                sleep(SEND_PAUSE_S)
-            t += HISTORY_WINDOW_S
-            sleep(REST_PAUSE_S)
+        done_to = dec.num(saved.get("history_to"))
+        if done_to is not None and not start <= done_to <= end:
+            done_to = None
+        sent, t = 0, (done_to if done_to is not None else start) + HISTORY_WINDOW_S
+        last_slot = int(done_to // HISTORY_STEP_S) if done_to is not None else None
+        try:
+            while t <= end + HISTORY_WINDOW_S and not self.stop_event.is_set():
+                data = self._get("/api/heatpump/temperature-history", window=HISTORY_WINDOW_S, end=int(t))
+                for s in sorted(data.get("samples") or [], key=lambda s: dec.num(s.get("t")) or 0):
+                    at = dec.num(s.get("t"))
+                    if at is None or at < start or at > end:
+                        continue
+                    slot = int(at // HISTORY_STEP_S)
+                    if last_slot is not None and slot <= last_slot:
+                        continue
+                    values = {k: v for k, v in dec.from_history_sample(s).items() if v is not None}
+                    if values:
+                        if not ap.report(self.cfg.key, values, observed_at=at, source=SOURCE):
+                            raise NotDelivered("history")
+                        sent += 1
+                        sleep(SEND_PAUSE_S)
+                    last_slot, done_to = slot, at
+                t += HISTORY_WINDOW_S
+                sleep(REST_PAUSE_S)
+        finally:
+            if done_to is not None:
+                self.store.update(self.cfg.key, history_to=done_to)
         if not self.stop_event.is_set():
             self.store.update(self.cfg.key, history_backfilled=True)
             log.info("%s: backfilled %d history points", self.cfg.key, sent)
@@ -506,8 +645,8 @@ class Manager(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 self.sync()
-            except Exception:  # noqa: BLE001 - keep managing
-                log.exception("arctic: config reload failed")
+            except Exception as exc:  # noqa: BLE001 - keep managing; never log upstream text
+                log.error("arctic: config reload failed (%s)", type(exc).__name__)
             self.stop_event.wait(CONFIG_EVERY_S)
         for link in self.links.values():
             link.stop()
